@@ -579,6 +579,8 @@ class Review(BaseModel):
 @app.post("/api/documents/{did}/review")
 def review(did: int, data: Review, user=Depends(current)):
     allowed(user, "REVIEWER")
+    if data.action != "decision":
+        require(data.target is not None, "Select the finding or related document to review.")
     with database() as cur:
         doc = document(cur, user, did, True)
         require(doc["status"] == "IN_REVIEW", "Review is closed or has not started.", 409)
@@ -589,6 +591,7 @@ def review(did: int, data: Review, user=Depends(current)):
                         VALUES(%s,%s,%s,%s)""", (did, user["employee_id"], data.outcome,
                                                (data.comments or "").strip() or None))
         elif data.action == "issue":
+            require(data.outcome == "RESOLVED", "Choose RESOLVED to close a finding.")
             cur.execute("""UPDATE validation_issues SET is_resolved=true WHERE document_id=%s
                         AND issue_id=%s AND NOT is_resolved""", (did, data.target))
         else:

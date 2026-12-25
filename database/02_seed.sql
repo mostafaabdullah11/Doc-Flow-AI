@@ -1,13 +1,9 @@
--- DocFlow AI | Phase 3 | 267 synthetic rows
--- Run after 01_schema.sql. The sample paths and OCR output are illustrative.
--- All addresses, tax references, names and transactions are fictional.
+
 BEGIN;
 SET LOCAL search_path TO public;
 SET LOCAL TIME ZONE 'Africa/Cairo';
 
--- Fixed example IDs make the cross-references below easy to follow.
--- Refuse a populated schema. Reset only these empty identity generators
--- transactionally, so even a retry after a rolled-back load is reproducible.
+
 DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM companies) OR EXISTS (SELECT 1 FROM suppliers) THEN

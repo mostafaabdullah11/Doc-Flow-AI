@@ -1,8 +1,4 @@
--- DocFlow AI | PostgreSQL | Phase 3
--- In an empty database, run 01_schema.sql first and 02_seed.sql second.
--- Use PostgreSQL mode in the editor. These scripts use PL/pgSQL triggers.
--- At READ COMMITTED, create each parent and its required child in the
--- same transaction. Insert a row in approvals to close an open review.
+
 BEGIN;
 SET LOCAL search_path TO public;
 

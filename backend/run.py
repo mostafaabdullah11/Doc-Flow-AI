@@ -84,16 +84,16 @@ def demo():
                     for sql in ("01_schema.sql", "02_seed.sql"):
                         cur.execute((ROOT / "database" / sql).read_text(encoding="utf-8"))
                     sample_files(cur, folder / "uploads")
-                    print("Temporary demo. Files and changes expire when this process stops.")
+                    accounts = {}
                     for account in ("mona", "omar", "hana"):
                         password = secrets.token_urlsafe(10)
                         login = account + "@reed.example"
                         cur.execute("UPDATE employees SET password_hash=%s WHERE email=%s RETURNING role",
                                     (PasswordHasher().hash(password), login))
-                        print(cur.fetchone()["role"], login, password, flush=True)
+                        accounts[cur.fetchone()["role"]] = {"email": login, "password": password}
             finally:
                 db.close()
-            yield
+            yield accounts
         finally:
             if (data / "postmaster.pid").exists():
                 subprocess.run(["pg_ctl", "-D", data, "-m", "fast", "-w", "stop"], check=True)
@@ -105,5 +105,9 @@ if __name__ == "__main__":
     temporary = "--demo" in sys.argv
     if not temporary and not os.getenv("DATABASE_URL"):
         raise SystemExit("Set DATABASE_URL to a configured DocFlow database or use --demo.")
-    with demo() if temporary else nullcontext():
+    with (demo() if temporary else nullcontext()) as accounts:
+        if temporary:
+            print("Temporary demo. Files and changes expire when this process stops.")
+            for role, account in accounts.items():
+                print(role, account["email"], account["password"], flush=True)
         uvicorn.run("main:app", host="127.0.0.1", port=int(os.getenv("DOCFLOW_PORT", "8000")))

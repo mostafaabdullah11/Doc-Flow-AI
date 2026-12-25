@@ -1,9 +1,4 @@
--- DocFlow AI | Phase 5 | PostgreSQL reports
--- Run this file in a fresh session after 01_schema.sql and 02_seed.sql.
--- Adjust the five values below for a different company or upload period.
--- Example: 1, DATE '2026-02-01', DATE '2026-02-28', 1, 'INVOICE'.
--- Both dates are inclusive in Cairo. NULL leaves an optional filter open.
--- The temporary view belongs to this session only. No business data changes.
+
 BEGIN ISOLATION LEVEL REPEATABLE READ;
 SET LOCAL TIME ZONE 'Africa/Cairo';
 
