@@ -7,16 +7,36 @@ CREATE TABLE companies (
     company_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     name varchar(150) NOT NULL CHECK (name ~ '[^[:space:]]'),
     tax_number varchar(50) NOT NULL UNIQUE CHECK (tax_number ~ '^[^[:space:]]+$'),
-    email varchar(255) CHECK (email ~ '^[^[:space:]]+$'),
+    email varchar(255) CHECK (
+        email ~* '^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$'
+    ),
     phone varchar(32) CHECK (phone ~ '[^[:space:]]' AND phone = btrim(phone)),
     created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+-- Function to convert email to lowercase
+CREATE OR REPLACE FUNCTION lowercase_email()
+RETURNS TRIGGER AS $$
+BEGIN
+    NEW.email := LOWER(NEW.email);
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Automatically convert email before inserting or updating
+CREATE TRIGGER trg_companies_lowercase_email
+BEFORE INSERT OR UPDATE ON companies
+FOR EACH ROW
+EXECUTE FUNCTION lowercase_email();
 
 CREATE TABLE employees (
     employee_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     company_id integer NOT NULL,
     full_name varchar(150) NOT NULL CHECK (full_name ~ '[^[:space:]]'),
-    email varchar(255) NOT NULL UNIQUE CHECK (email = lower(email) AND email ~ '^[^[:space:]]+$'),
+    email varchar(255) NOT NULL UNIQUE CHECK (
+        email = lower(email) AND
+        email ~* '^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$'
+    ),
     password_hash text NOT NULL CHECK (password_hash ~ '[^[:space:]]'),
     role varchar(16) NOT NULL CHECK (role IN ('ADMIN', 'REVIEWER', 'UPLOADER')),
     is_active boolean NOT NULL DEFAULT true,
@@ -25,16 +45,31 @@ CREATE TABLE employees (
         REFERENCES companies(company_id) ON UPDATE RESTRICT ON DELETE RESTRICT
 );
 
+-- Automatically convert employee emails to lowercase
+CREATE TRIGGER trg_employees_lowercase_email
+BEFORE INSERT OR UPDATE ON employees
+FOR EACH ROW
+EXECUTE FUNCTION lowercase_email();
+
+
 CREATE TABLE suppliers (
     supplier_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     name varchar(150) NOT NULL CHECK (name ~ '[^[:space:]]'),
     tax_number varchar(50) NOT NULL UNIQUE CHECK (tax_number ~ '^[^[:space:]]+$'),
-    email varchar(255) CHECK (email ~ '^[^[:space:]]+$'),
+    email varchar(255) CHECK (
+        email ~* '^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$'
+    ),
     phone varchar(32) CHECK (phone ~ '[^[:space:]]' AND phone = btrim(phone)),
     street varchar(200) CHECK (street ~ '[^[:space:]]'),
     city varchar(100) CHECK (city ~ '[^[:space:]]'),
     country varchar(100) CHECK (country ~ '[^[:space:]]')
 );
+
+-- Automatically convert supplier emails to lowercase
+CREATE TRIGGER trg_suppliers_lowercase_email
+BEFORE INSERT OR UPDATE ON suppliers
+FOR EACH ROW
+EXECUTE FUNCTION lowercase_email();
 
 CREATE TABLE company_suppliers (
     company_id integer,
