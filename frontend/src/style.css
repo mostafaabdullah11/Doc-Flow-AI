@@ -544,6 +544,24 @@ nav button {
 .heading .muted {
   margin: 5px 0 0;
 }
+.report-picker {
+  margin: 0;
+  color: var(--muted);
+  min-width: min(240px, 100%);
+}
+.report-results {
+  margin-bottom: 18px;
+}
+.report-results p {
+  margin-bottom: 0;
+}
+.report-results .scroll {
+  max-height: 390px;
+}
+.report-results th {
+  position: sticky;
+  top: 0;
+}
 .filters {
   display: flex;
   flex-wrap: wrap;

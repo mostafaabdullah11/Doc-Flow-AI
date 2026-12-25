@@ -348,19 +348,35 @@ def documents(user=Depends(current)):
         return display_amounts(rows(cur, sql + " ORDER BY d.uploaded_at DESC, d.document_id DESC", args))
 
 
+# Use only the named queries in the checked-in SQL file. The standalone demo
+# setup, company selector and temporary view are never executed by the API.
+REPORTS = dict(re.findall(
+    r"^-- report: (\w+)\n(.*?);$",
+    (ROOT / "database" / "03_queries.sql").read_text(encoding="utf-8"),
+    re.MULTILINE | re.DOTALL,
+))
+
+
 @app.get("/api/dashboard")
 def dashboard(start: date | None = None, end: date | None = None, supplier: int | None = None,
-              kind: str | None = None, user=Depends(current)):
+              kind: Literal["INVOICE", "PURCHASE_ORDER"] | None = None,
+              report: str = "activity", user=Depends(current)):
     allowed(user, "ADMIN")
-    require(not start or not end or start <= end, "End date must follow start date.")
+    require(report in REPORTS, "Unknown report.")
+    require(not start or not end or start <= end, "Choose an end date on or after the start date.")
     sql, args = scope(user)
-    for clause, value in [("d.uploaded_at::date >= %s", start), ("d.uploaded_at::date <= %s", end),
+    for clause, value in [("d.uploaded_at >= %s", start), ("d.uploaded_at < %s::date + 1", end),
                           ("s.supplier_id=%s", supplier), ("d.doc_type=%s", kind)]:
-        if value:
+        if value is not None:
             sql += " AND " + clause
             args += (value,)
     with database() as cur:
+        # Keep the report, cards and underlying documents on the same snapshot.
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        cur.execute("SET LOCAL TIME ZONE 'Africa/Cairo'")
+        grouped = "WITH report_documents AS (" + sql + ") SELECT * FROM (" + REPORTS[report] + ") results"
         return dict(
+            report=display_amounts(rows(cur, grouped, args)),
             summary=rows(cur, "SELECT status,count(*) AS count FROM (" + sql + ") x GROUP BY status", args),
             totals=rows(cur, """SELECT currency,doc_type,sum(total_amount)::text AS amount FROM (""" + sql +
                         """) x WHERE status='APPROVED' GROUP BY currency,doc_type ORDER BY currency,doc_type""", args),

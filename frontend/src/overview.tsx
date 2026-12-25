@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import {
   Files,
   ArrowRight,
@@ -17,6 +17,7 @@ import {
   Supplier,
   Doc,
   Summary,
+  ReportRow,
   label,
   money,
   day,
@@ -130,10 +131,115 @@ export function Documents({ role, go, version }: { role: Role; go: Go; version: 
     </>
   )
 }
+const reports = {
+  activity: ['Upload activity', 'Document status by uploader and type.'],
+  spending: [
+    'Approved supplier totals',
+    'Approved invoices and orders are shown separately in each currency.',
+  ],
+  issues: ['Open validation issues', 'Unresolved findings on drafts and documents in review.'],
+  extraction: [
+    'Extraction performance',
+    'Each retry counts as an attempt. Confidence excludes unscored attempts.',
+  ],
+  duplicates: [
+    'Duplicate reviews',
+    'Filters apply to suspected copies. Each comparison has its own review status.',
+  ],
+  matching: [
+    'Order matching',
+    'Approved and in-review documents. Confirmed links take priority over pending matches.',
+  ],
+  decisions: [
+    'Reviewer decisions',
+    'Average hours run from upload to final decision, including time in draft.',
+  ],
+}
+
+type ReportName = keyof typeof reports
+type Group = { name: string; ids: number[] }
+
+function cellValue(row: ReportRow, key: string) {
+  const value = row[key]
+  if (value == null) return '—'
+  if (key === 'average_value' || key === 'approved_total') return money(String(value), '')
+  if (['doc_type', 'severity', 'flag_status', 'rule_code'].includes(key)) return label(String(value))
+  return String(value)
+}
+
+function ReportTable({ rows, inspect }: { rows: ReportRow[]; inspect: (group: Group) => void }) {
+  if (!rows.length) return <p className="pad muted">0 results for these filters.</p>
+  const columns = Object.keys(rows[0]).filter((key) => key !== 'document_ids')
+  return (
+    <div className="scroll">
+      <table aria-label="Report results">
+        <thead>
+          <tr>
+            {columns.map((key) => (
+              <th key={key}>{label(key)}</th>
+            ))}
+            <th>Documents in group</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row, index) => {
+            const name = columns
+              .filter((key) =>
+                [
+                  'uploader',
+                  'doc_type',
+                  'supplier',
+                  'currency',
+                  'severity',
+                  'rule_code',
+                  'engine',
+                  'flag_status',
+                  'reviewer',
+                ].includes(key),
+              )
+              .map((key) => cellValue(row, key))
+              .join(' · ')
+            return (
+              <tr key={index}>
+                {columns.map((key) => (
+                  <td className="number" key={key}>
+                    {cellValue(row, key)}
+                  </td>
+                ))}
+                <td>
+                  <button
+                    className="link"
+                    aria-label={'View documents for ' + name}
+                    onClick={() => inspect({ name, ids: row.document_ids })}
+                  >
+                    View {row.document_ids.length} <ArrowRight />
+                  </button>
+                </td>
+              </tr>
+            )
+          })}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
 export function Dashboard({ vendors, version, go }: { vendors: Supplier[]; version: number; go: Go }) {
   const [filters, setFilters] = useState(''),
-    [selected, select] = useState('')
-  const { data, error } = useData<Summary>('dashboard?' + filters, version)
+    [selected, select] = useState<string | Group>(''),
+    [report, setReport] = useState<ReportName>('activity')
+  const detail = useRef<HTMLElement>(null)
+  const { data, error } = useData<Summary>('dashboard?report=' + report + '&' + filters, version)
+  const visible =
+    data?.documents.filter((doc) =>
+      typeof selected === 'string'
+        ? !selected || doc.status === selected
+        : selected.ids.includes(doc.document_id),
+    ) || []
+  function inspect(group: Group | string) {
+    select(group)
+    detail.current?.scrollIntoView({ block: 'start' })
+  }
   const count = (s: string) => data?.summary.find((r) => r.status === s)?.count || 0
   const cards = [
     { name: 'All documents', n: data?.documents.length, icon: Files, s: '' },
@@ -143,7 +249,27 @@ export function Dashboard({ vendors, version, go }: { vendors: Supplier[]; versi
   ]
   return (
     <>
-      <Heading title="Dashboard" subtitle="Document activity and approval totals for your company." />
+      <Heading
+        title="Dashboard"
+        subtitle="Reports use the upload date in Cairo. Both dates are included."
+      >
+        <label className="report-picker">
+          Report
+          <select
+            value={report}
+            onChange={(e) => {
+              setReport(e.target.value as ReportName)
+              select('')
+            }}
+          >
+            {Object.entries(reports).map(([key, [name]]) => (
+              <option value={key} key={key}>
+                {name}
+              </option>
+            ))}
+          </select>
+        </label>
+      </Heading>
       <form
         className="filters"
         onSubmit={(e) => {
@@ -195,7 +321,7 @@ export function Dashboard({ vendors, version, go }: { vendors: Supplier[]; versi
               <button
                 key={c.name}
                 className={'metric ' + (selected === c.s ? 'chosen' : '')}
-                onClick={() => select(c.s)}
+                onClick={() => inspect(c.s)}
               >
                 <span className={'tile ' + c.s}>
                   <c.icon />
@@ -220,7 +346,7 @@ export function Dashboard({ vendors, version, go }: { vendors: Supplier[]; versi
               </div>
               <div className="legend">
                 {statuses.map((s) => (
-                  <button key={s} onClick={() => select(s)}>
+                  <button key={s} onClick={() => inspect(s)}>
                     <i className={s} />
                     {label(s)} · {count(s)}
                   </button>
@@ -242,16 +368,26 @@ export function Dashboard({ vendors, version, go }: { vendors: Supplier[]; versi
               )}
             </section>
           </div>
-          <section className="panel">
+          <section className="panel report-results">
+            <div className="pad">
+              <h2>{reports[report][0]}</h2>
+              <p className="muted">{reports[report][1]}</p>
+            </div>
+            <ReportTable rows={data.report} inspect={inspect} />
+          </section>
+          <section className="panel" ref={detail}>
             <div className="row pad">
-              <h2>{selected ? label(selected) : 'All documents'}</h2>
+              <h2>
+                {typeof selected === 'string' ? label(selected) || 'All documents' : selected.name} ·{' '}
+                {visible.length}
+              </h2>
               {selected && (
                 <button className="link" onClick={() => select('')}>
                   Show all
                 </button>
               )}
             </div>
-            <Table docs={data.documents.filter((d) => !selected || d.status === selected)} go={go} />
+            <Table docs={visible} go={go} />
           </section>
         </>
       )}

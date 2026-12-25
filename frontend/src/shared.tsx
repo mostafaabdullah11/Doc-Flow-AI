@@ -55,7 +55,12 @@ export type Detail = Doc & {
   extractions: Extraction[]
   decision?: { full_name: string; decision: string; comments: string; decided_at: string }
 }
+export type ReportRow = {
+  document_ids: number[]
+  [key: string]: string | number | number[] | null
+}
 export type Summary = {
+  report: ReportRow[]
   documents: Doc[]
   issues: number
   summary: { status: string; count: number }[]
