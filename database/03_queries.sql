@@ -1,43 +1,42 @@
+USE docflow_ai;
+SET SESSION time_zone = '+02:00'; -- Cairo offset for the example dates.
+SET SESSION group_concat_max_len = 1048576;
+-- Change these filters before running the seven reports.
+SET @company_id = 1;
+SET @start_date = NULL;
+SET @end_date = NULL;
+SET @supplier_id = NULL;
+SET @doc_type = NULL;
 
-BEGIN ISOLATION LEVEL REPEATABLE READ;
-SET LOCAL TIME ZONE 'Africa/Cairo';
+DROP TEMPORARY TABLE IF EXISTS report_documents;
 
-CREATE TEMP VIEW report_documents AS
-WITH filters AS (
-    SELECT 1::integer AS company_id,
-           NULL::date AS start_date,
-           NULL::date AS end_date,
-           NULL::integer AS supplier_id,
-           NULL::text AS doc_type
-)
+CREATE TEMPORARY TABLE report_documents AS
 SELECT d.document_id, d.doc_type, d.status, d.uploaded_at, d.uploaded_by,
        e.full_name AS uploader, s.supplier_id, s.name AS supplier,
        COALESCE(i.currency, p.currency) AS currency,
        COALESCE(i.total_amount, p.total_amount) AS total_amount
 FROM documents d
 JOIN employees e ON e.employee_id = d.uploaded_by
-JOIN filters f ON f.company_id = e.company_id
 LEFT JOIN invoices i ON i.invoice_id = d.document_id
 LEFT JOIN purchase_orders p ON p.po_id = d.document_id
 JOIN suppliers s ON s.supplier_id = COALESCE(i.supplier_id, p.supplier_id)
-WHERE (f.start_date IS NULL OR d.uploaded_at >= f.start_date)
-  AND (f.end_date IS NULL OR d.uploaded_at < f.end_date + 1)
-  AND (f.supplier_id IS NULL OR s.supplier_id = f.supplier_id)
-  AND (f.doc_type IS NULL OR d.doc_type = f.doc_type);
+WHERE e.company_id = @company_id
+  AND (@start_date IS NULL OR d.uploaded_at >= @start_date)
+  AND (@end_date IS NULL OR d.uploaded_at < DATE_ADD(@end_date, INTERVAL 1 DAY))
+  AND (@supplier_id IS NULL OR s.supplier_id = @supplier_id)
+  AND (@doc_type IS NULL OR d.doc_type = @doc_type);
 
--- Each named SELECT also runs in the admin dashboard. There, report_documents
--- comes from the authenticated company's filtered query. document_ids drives
--- the drill-down and contains each contributing document only once per row.
+-- Each query uses the filtered company documents. document_ids lists the contributing records.
 
 -- report: activity
 -- 1. Which uploaders have documents waiting for review?
 SELECT uploader, doc_type,
        COUNT(*) AS documents,
-       COUNT(*) FILTER (WHERE status = 'DRAFT') AS drafts,
-       COUNT(*) FILTER (WHERE status = 'IN_REVIEW') AS in_review,
-       COUNT(*) FILTER (WHERE status = 'APPROVED') AS approved,
-       COUNT(*) FILTER (WHERE status = 'REJECTED') AS rejected,
-       ARRAY_AGG(document_id ORDER BY document_id) AS document_ids
+       COUNT(CASE WHEN status = 'DRAFT' THEN 1 END) AS drafts,
+       COUNT(CASE WHEN status = 'IN_REVIEW' THEN 1 END) AS in_review,
+       COUNT(CASE WHEN status = 'APPROVED' THEN 1 END) AS approved,
+       COUNT(CASE WHEN status = 'REJECTED' THEN 1 END) AS rejected,
+       GROUP_CONCAT(document_id ORDER BY document_id SEPARATOR ',') AS document_ids
 FROM report_documents
 GROUP BY uploaded_by, uploader, doc_type
 ORDER BY in_review DESC, uploader, uploaded_by, doc_type;
@@ -49,7 +48,7 @@ SELECT supplier, doc_type, currency,
        COUNT(*) AS documents,
        SUM(total_amount) AS approved_total,
        ROUND(AVG(total_amount), 2) AS average_value,
-       ARRAY_AGG(document_id ORDER BY document_id) AS document_ids
+       GROUP_CONCAT(document_id ORDER BY document_id SEPARATOR ',') AS document_ids
 FROM report_documents
 WHERE status = 'APPROVED'
 GROUP BY supplier_id, supplier, doc_type, currency
@@ -61,7 +60,7 @@ ORDER BY currency, doc_type, approved_total DESC, supplier, supplier_id;
 SELECT v.severity, v.rule_code,
        COUNT(*) AS findings,
        COUNT(DISTINCT r.document_id) AS affected_documents,
-       ARRAY_AGG(DISTINCT r.document_id ORDER BY r.document_id) AS document_ids
+       GROUP_CONCAT(DISTINCT r.document_id ORDER BY r.document_id SEPARATOR ',') AS document_ids
 FROM report_documents r
 JOIN validation_issues v ON v.document_id = r.document_id
 WHERE NOT v.is_resolved AND r.status IN ('DRAFT', 'IN_REVIEW')
@@ -74,10 +73,10 @@ ORDER BY v.severity, findings DESC, v.rule_code;
 SELECT x.engine,
        COUNT(DISTINCT r.document_id) AS documents,
        COUNT(*) AS attempts,
-       COUNT(*) FILTER (WHERE NULLIF(BTRIM(x.raw_text), '') IS NULL) AS no_text,
+       COUNT(CASE WHEN NULLIF(TRIM(x.raw_text), '') IS NULL THEN 1 END) AS no_text,
        COUNT(x.confidence_score) AS scored_attempts,
        ROUND(AVG(x.confidence_score), 2) AS avg_confidence,
-       ARRAY_AGG(DISTINCT r.document_id ORDER BY r.document_id) AS document_ids
+       GROUP_CONCAT(DISTINCT r.document_id ORDER BY r.document_id SEPARATOR ',') AS document_ids
 FROM report_documents r
 JOIN extraction_results x ON x.document_id = r.document_id
 GROUP BY x.engine
@@ -90,7 +89,7 @@ SELECT r.doc_type, f.status AS flag_status,
        COUNT(*) AS comparisons,
        COUNT(DISTINCT f.duplicate_document_id) AS suspected_copies,
        ROUND(AVG(f.similarity_score), 2) AS avg_similarity,
-       ARRAY_AGG(DISTINCT r.document_id ORDER BY r.document_id) AS document_ids
+       GROUP_CONCAT(DISTINCT r.document_id ORDER BY r.document_id SEPARATOR ',') AS document_ids
 FROM report_documents r
 JOIN duplicate_flags f ON f.duplicate_document_id = r.document_id
 GROUP BY r.doc_type, f.status
@@ -102,8 +101,8 @@ ORDER BY CASE f.status WHEN 'PENDING' THEN 1 WHEN 'CONFIRMED' THEN 2 ELSE 3 END,
 -- proposals. A document with only dismissed pairs has no active match.
 WITH coverage AS (
     SELECT r.document_id, r.doc_type, r.supplier_id, r.supplier,
-           CASE WHEN BOOL_OR(m.status = 'CONFIRMED') THEN 'CONFIRMED'
-                WHEN BOOL_OR(m.status = 'PENDING') THEN 'PENDING'
+           CASE WHEN MAX(m.status = 'CONFIRMED') THEN 'CONFIRMED'
+                WHEN MAX(m.status = 'PENDING') THEN 'PENDING'
                 ELSE 'UNMATCHED' END AS match_status
     FROM report_documents r
     LEFT JOIN invoice_po_matches m
@@ -113,10 +112,10 @@ WITH coverage AS (
 )
 SELECT supplier, doc_type,
        COUNT(*) AS documents,
-       COUNT(*) FILTER (WHERE match_status = 'CONFIRMED') AS confirmed,
-       COUNT(*) FILTER (WHERE match_status = 'PENDING') AS pending,
-       COUNT(*) FILTER (WHERE match_status = 'UNMATCHED') AS unmatched,
-       ARRAY_AGG(document_id ORDER BY document_id) AS document_ids
+       COUNT(CASE WHEN match_status = 'CONFIRMED' THEN 1 END) AS confirmed,
+       COUNT(CASE WHEN match_status = 'PENDING' THEN 1 END) AS pending,
+       COUNT(CASE WHEN match_status = 'UNMATCHED' THEN 1 END) AS unmatched,
+       GROUP_CONCAT(document_id ORDER BY document_id SEPARATOR ',') AS document_ids
 FROM coverage
 GROUP BY supplier_id, supplier, doc_type
 ORDER BY unmatched DESC, pending DESC, supplier, supplier_id, doc_type;
@@ -126,10 +125,10 @@ ORDER BY unmatched DESC, pending DESC, supplier, supplier_id, doc_type;
 -- Elapsed time includes drafting. There is no submission timestamp.
 SELECT e.full_name AS reviewer, r.doc_type,
        COUNT(*) AS decisions,
-       COUNT(*) FILTER (WHERE a.decision = 'APPROVED') AS approved,
-       COUNT(*) FILTER (WHERE a.decision = 'REJECTED') AS rejected,
-       ROUND(AVG(EXTRACT(EPOCH FROM a.decided_at - r.uploaded_at)) / 3600, 2) AS avg_hours,
-       ARRAY_AGG(r.document_id ORDER BY r.document_id) AS document_ids
+       COUNT(CASE WHEN a.decision = 'APPROVED' THEN 1 END) AS approved,
+       COUNT(CASE WHEN a.decision = 'REJECTED' THEN 1 END) AS rejected,
+       ROUND(AVG(TIMESTAMPDIFF(MICROSECOND, r.uploaded_at, a.decided_at)) / 3600000000, 2) AS avg_hours,
+       GROUP_CONCAT(r.document_id ORDER BY r.document_id SEPARATOR ',') AS document_ids
 FROM report_documents r
 JOIN approvals a ON a.document_id = r.document_id
 JOIN employees e ON e.employee_id = a.reviewer_id
@@ -137,5 +136,4 @@ GROUP BY e.employee_id, e.full_name, r.doc_type
 ORDER BY decisions DESC, reviewer, e.employee_id, r.doc_type;
 
 -- end reports
-DROP VIEW pg_temp.report_documents;
-COMMIT;
+DROP TEMPORARY TABLE report_documents;

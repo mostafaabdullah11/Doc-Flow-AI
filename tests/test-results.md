@@ -1,3 +1,5 @@
+> Historical PostgreSQL results only. These runs preceded the MySQL conversion and do not validate this edition. See [MySQL test plan](test-plan.md).
+
 # Phase 6 — Test results
 
 **Passed on 25 December 2026.** Two consecutive full runs of the [test runner](run_tests.py) completed with exit code 0 on Windows using Python 3.13.5 and PostgreSQL 18.6. Each run started from a new copy of the synthetic seed data, used a local FastAPI server and stopped both servers afterward. The [test plan](test-plan.md) contains the command, expected outcomes and case IDs.

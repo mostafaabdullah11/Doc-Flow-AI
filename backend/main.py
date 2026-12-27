@@ -1,25 +1,25 @@
-"""Single-process local API. Use run.py with DATABASE_URL, or run.py --demo."""
+"""Single-process local API. Use run.py with MySQL connection settings."""
 import os
 import re
 import secrets
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from threading import Lock
 from typing import Literal
 
-import psycopg2
+import mysql.connector
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from psycopg2.extras import RealDictCursor
 from pydantic import BaseModel, Field, ConfigDict
 
+from db import acquire_write_lock, connect, validate
 from extraction import inspect_file, read_source, suggestions
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -57,37 +57,61 @@ def invalid(request, exc):
 
 
 @contextmanager
-def database():
+def database(write=False):
     db = None
     try:
-        db = psycopg2.connect(os.environ["DATABASE_URL"], connect_timeout=5)
-        with db, db.cursor(cursor_factory=RealDictCursor) as cur:
+        db = connect()
+        # A read request sees one consistent snapshot; writes see the latest commits.
+        db.start_transaction(isolation_level="READ COMMITTED" if write else "REPEATABLE READ",
+                             readonly=not write)
+        with db.cursor(dictionary=True, buffered=True) as cur:
+            if write:
+                require(acquire_write_lock(cur), "Another change is in progress. Please retry.", 409)
             yield cur
-    except psycopg2.Error as exc:
-        if exc.pgcode == "23505":
+            if write:
+                validate(cur)
+        db.commit()
+    except mysql.connector.Error as exc:
+        if db:
+            with suppress(mysql.connector.Error):
+                db.rollback()
+        if exc.errno == 1062:
             raise HTTPException(409, "That account, registration, link or decision already exists.") from exc
-        if exc.pgcode == "23514" and not exc.diag.constraint_name:
-            raise HTTPException(409, exc.diag.message_primary) from exc
-        if exc.pgcode and exc.pgcode[:2] in ("23", "22"):
+        if exc.errno == 1644:
+            raise HTTPException(409, exc.msg) from exc
+        if exc.errno in (1048, 1264, 1265, 1292, 1366, 1406, 1451, 1452, 3819, 4025):
             raise HTTPException(422, "Check the field lengths, values and linked records.") from exc
-        if exc.pgcode and exc.pgcode.startswith("40"):
+        if exc.errno in (1205, 1213, 3572):
             raise HTTPException(409, "Another change is in progress. Please retry.") from exc
-        if isinstance(exc, psycopg2.OperationalError):
-            raise HTTPException(503, "Cannot connect to PostgreSQL.") from exc
+        if exc.errno in (1044, 1045, 1049, 2002, 2003, 2006, 2013, 2055) or isinstance(exc, mysql.connector.errors.InterfaceError):
+            raise HTTPException(503, "Cannot connect to MySQL. Check the server and connection settings.") from exc
+        raise
+    except Exception:
+        if db:
+            with suppress(mysql.connector.Error):
+                db.rollback()
         raise
     finally:
         if db:
-            db.close()
+            db.close()  # releases the connection-scoped write lock
+
+
+def json_record(record):
+    if record is not None:
+        for key in ("is_active", "is_resolved", "shared"):
+            if key in record:
+                record[key] = bool(record[key])
+    return record
 
 
 def one(cur, query, args=()):
     cur.execute(query, args)
-    return cur.fetchone()
+    return json_record(cur.fetchone())
 
 
 def rows(cur, query, args=()):
     cur.execute(query, args)
-    return cur.fetchall()
+    return [json_record(record) for record in cur.fetchall()]
 
 
 PROFILE = """SELECT e.employee_id,e.full_name,e.email,e.role,e.company_id,c.name company
@@ -135,7 +159,7 @@ class Registration(Credentials):
 
 def email(value):
     normalized = value.strip().lower()
-    require(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", normalized), "Enter a valid email address.")
+    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9-]+(?:[.][A-Za-z0-9-]+)*[.][A-Za-z]{2,}", normalized), "Enter a valid email address.")
     return normalized
 
 
@@ -148,13 +172,14 @@ def new_password(value):
 def register(data: Registration, response: Response):
     login = email(data.email)
     encoded = new_password(data.password)
-    with database() as cur:
-        company = one(cur, "INSERT INTO companies(name,tax_number) VALUES(%s,%s) RETURNING company_id",
-                      (data.company.strip(), data.tax_number.strip()))
-        employee = one(cur, """INSERT INTO employees(company_id,full_name,email,password_hash,role)
-                            VALUES(%s,%s,%s,%s,'ADMIN') RETURNING employee_id""",
-                       (company["company_id"], data.full_name.strip(), login, encoded))
-        user = one(cur, PROFILE, (employee["employee_id"],))
+    with database(write=True) as cur:
+        cur.execute("INSERT INTO companies(name,tax_number) VALUES(%s,%s)",
+                    (data.company.strip(), data.tax_number.strip()))
+        company_id = cur.lastrowid
+        cur.execute("""INSERT INTO employees(company_id,full_name,email,password_hash,role)
+                       VALUES(%s,%s,%s,%s,'ADMIN')""",
+                    (company_id, data.full_name.strip(), login, encoded))
+        user = one(cur, PROFILE, (cur.lastrowid,))
     return sign_in(response, user)
 
 
@@ -201,7 +226,7 @@ def company(user=Depends(current)):
 @app.put("/api/company")
 def edit_company(data: Company, user=Depends(current)):
     allowed(user, "ADMIN")
-    with database() as cur:
+    with database(write=True) as cur:
         cur.execute("UPDATE companies SET name=%s,email=%s,phone=%s WHERE company_id=%s",
                     (data.name, email(data.email) if data.email else None, data.phone or None, user["company_id"]))
 
@@ -228,7 +253,7 @@ def save_employee(data: Employee, emp: int | None = None, user=Depends(current))
     allowed(user, "ADMIN")
     fields = (data.full_name.strip(), email(data.email), data.role, data.is_active,
               new_password(data.password) if data.password or emp is None else None, user["company_id"])
-    with database() as cur:
+    with database(write=True) as cur:
         if emp is None:
             cur.execute("""INSERT INTO employees(full_name,email,role,is_active,password_hash,company_id)
                         VALUES (%s,%s,%s,%s,%s,%s)""", fields)
@@ -273,15 +298,16 @@ def save_supplier(data: Supplier, sid: int | None = None, user=Depends(current))
     cid = user["company_id"]
     contact = (email(data.email) if data.email else None, data.phone or None, data.street or None,
                data.city or None, data.country or None)
-    with database() as cur:
+    with database(write=True) as cur:
         if sid is None:
             vendor = one(cur, "SELECT supplier_id,name FROM suppliers WHERE tax_number=%s", (data.tax_number,))
             if vendor:
                 require(vendor["name"] == data.name, "Look up the tax number and confirm the supplier name.", 409)
             else:
-                vendor = one(cur, """INSERT INTO suppliers(name,tax_number,email,phone,street,city,country)
-                                   VALUES(%s,%s,%s,%s,%s,%s,%s) RETURNING supplier_id""",
-                             (data.name, data.tax_number) + contact)
+                cur.execute("""INSERT INTO suppliers(name,tax_number,email,phone,street,city,country)
+                               VALUES(%s,%s,%s,%s,%s,%s,%s)""",
+                            (data.name, data.tax_number) + contact)
+                vendor = {"supplier_id": cur.lastrowid}
             cur.execute("INSERT INTO company_suppliers VALUES(%s,%s)", (cid, vendor["supplier_id"]))
         else:
             cur.execute("""UPDATE suppliers SET email=%s,phone=%s,street=%s,city=%s,country=%s
@@ -293,7 +319,7 @@ def save_supplier(data: Supplier, sid: int | None = None, user=Depends(current))
 @app.delete("/api/suppliers/{sid}")
 def unlink(sid: int, user=Depends(current)):
     allowed(user, "ADMIN")
-    with database() as cur:
+    with database(write=True) as cur:
         cur.execute("DELETE FROM company_suppliers WHERE company_id=%s AND supplier_id=%s",
                     (user["company_id"], sid))
         require(cur.rowcount, "Supplier not found.", 404)
@@ -319,7 +345,7 @@ def scope(user):
 
 
 def display_amounts(records):
-    # Keep exact PostgreSQL decimals through JSON, including draft round trips.
+    # Keep exact MySQL decimals through JSON, including draft round trips.
     for record in records:
         for key, value in record.items():
             if isinstance(value, Decimal):
@@ -357,6 +383,13 @@ REPORTS = dict(re.findall(
 ))
 
 
+def report_query(sql, report):
+    query = "\n".join(line for line in REPORTS[report].splitlines()
+                      if not line.lstrip().startswith("--")).strip()
+    prefix = "WITH report_documents AS (" + sql + ")"
+    return prefix + (", " + query[5:] if query.upper().startswith("WITH ") else " " + query)
+
+
 @app.get("/api/dashboard")
 def dashboard(start: date | None = None, end: date | None = None, supplier: int | None = None,
               kind: Literal["INVOICE", "PURCHASE_ORDER"] | None = None,
@@ -365,20 +398,21 @@ def dashboard(start: date | None = None, end: date | None = None, supplier: int 
     require(report in REPORTS, "Unknown report.")
     require(not start or not end or start <= end, "Choose an end date on or after the start date.")
     sql, args = scope(user)
-    for clause, value in [("d.uploaded_at >= %s", start), ("d.uploaded_at < %s::date + 1", end),
+    for clause, value in [("d.uploaded_at >= %s", start), ("d.uploaded_at < DATE_ADD(%s, INTERVAL 1 DAY)", end),
                           ("s.supplier_id=%s", supplier), ("d.doc_type=%s", kind)]:
         if value is not None:
             sql += " AND " + clause
             args += (value,)
     with database() as cur:
         # Keep the report, cards and underlying documents on the same snapshot.
-        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        cur.execute("SET LOCAL TIME ZONE 'Africa/Cairo'")
-        grouped = "WITH report_documents AS (" + sql + ") SELECT * FROM (" + REPORTS[report] + ") results"
+        grouped = report_query(sql, report)
+        result = display_amounts(rows(cur, grouped, args))
+        for record in result:
+            record["document_ids"] = [int(value) for value in (record["document_ids"] or "").split(",") if value]
         return dict(
-            report=display_amounts(rows(cur, grouped, args)),
+            report=result,
             summary=rows(cur, "SELECT status,count(*) AS count FROM (" + sql + ") x GROUP BY status", args),
-            totals=rows(cur, """SELECT currency,doc_type,sum(total_amount)::text AS amount FROM (""" + sql +
+            totals=rows(cur, """SELECT currency,doc_type,CAST(SUM(total_amount) AS CHAR) AS amount FROM (""" + sql +
                         """) x WHERE status='APPROVED' GROUP BY currency,doc_type ORDER BY currency,doc_type""", args),
             issues=one(cur, "SELECT count(*) AS count FROM validation_issues JOIN (" + sql +
                        ") x USING(document_id) WHERE NOT is_resolved AND status IN ('IN_REVIEW','DRAFT')", args)["count"],
@@ -395,10 +429,11 @@ def upload(file: UploadFile = File(), kind: Literal["INVOICE", "PURCHASE_ORDER"]
     FILES.mkdir(parents=True, exist_ok=True)
     path = FILES / (secrets.token_hex(24) + ext)
     try:
-        with database() as cur:
-            row = one(cur, """INSERT INTO documents(file_name,file_type,file_path,doc_type,uploaded_by)
-                VALUES(%s,%s,%s,%s,%s) RETURNING document_id""",
+        with database(write=True) as cur:
+            cur.execute("""INSERT INTO documents(file_name,file_type,file_path,doc_type,uploaded_by)
+                VALUES(%s,%s,%s,%s,%s)""",
                 (Path(file.filename or "upload").name, mime, path.name, kind, user["employee_id"]))
+            row = {"document_id": cur.lastrowid}
             statement = ("INSERT INTO invoices(invoice_id,supplier_id) VALUES(%s,%s)" if kind == "INVOICE"
                          else "INSERT INTO purchase_orders(po_id,supplier_id) VALUES(%s,%s)")
             cur.execute(statement, (row["document_id"], supplier))
@@ -452,7 +487,7 @@ def extract(did: int, user=Depends(current)):
         path = source(cur, did)
     require(path.is_file(), "Source file unavailable.", 404)
     text, engine, confidence, error = read_source(path)
-    with database() as cur:
+    with database(write=True) as cur:
         doc = document(cur, user, did, True)
         require(doc["status"] == "DRAFT", "This document has been submitted.", 409)
         cur.execute("""INSERT INTO extraction_results(document_id,engine,language,raw_text,confidence_score)
@@ -546,7 +581,7 @@ def submit(cur, user, did, data, invoice):
 @app.put("/api/documents/{did}")
 def edit(did: int, data: Draft, user=Depends(current)):
     allowed(user, "UPLOADER")
-    with database() as cur:
+    with database(write=True) as cur:
         doc = document(cur, user, did, True)
         require(doc["status"] == "DRAFT", "This document has already been submitted.", 409)
         invoice = doc["doc_type"] == "INVOICE"
@@ -563,8 +598,9 @@ def edit(did: int, data: Draft, user=Depends(current)):
                         values + (data.total_amount, did))
             cur.execute("DELETE FROM po_items WHERE po_id=%s", (did,))
             add = "INSERT INTO po_items VALUES (%s,%s,%s,%s,%s)"
-        cur.executemany(add, [(did, n, line.description, line.quantity, line.unit_price)
-                             for n, line in enumerate(data.lines, 1)])
+        if data.lines:
+            cur.executemany(add, [(did, n, line.description, line.quantity, line.unit_price)
+                                 for n, line in enumerate(data.lines, 1)])
         if data.submit:
             submit(cur, user, did, data, invoice)
 
@@ -581,7 +617,7 @@ def review(did: int, data: Review, user=Depends(current)):
     allowed(user, "REVIEWER")
     if data.action != "decision":
         require(data.target is not None, "Select the finding or related document to review.")
-    with database() as cur:
+    with database(write=True) as cur:
         doc = document(cur, user, did, True)
         require(doc["status"] == "IN_REVIEW", "Review is closed or has not started.", 409)
         require(doc["uploaded_by"] != user["employee_id"], "You cannot review your own upload.", 403)

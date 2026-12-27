@@ -1,3 +1,5 @@
+> This is the original logical design and PostgreSQL-era type proposal. For the implemented MySQL column types, defaults and validation rules, use [01_schema.sql](../database/01_schema.sql). The table relationships remain the same.
+
 # DocFlow AI — Data dictionary
 
 **Phase 2 · Task 2.3** · [Proposal](01-proposal.md) · [Chen ERD](../design/ERD.drawio) · [Relational mapping](../design/Relational_Mapping.drawio) · [Normalization](03b-normalization.md)

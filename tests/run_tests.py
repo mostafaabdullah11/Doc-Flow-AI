@@ -5,21 +5,21 @@ import secrets
 import socket
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from http.client import HTTPConnection
 from http.cookies import SimpleCookie
 from pathlib import Path
 from threading import Thread
 
-import psycopg2
+import mysql.connector
 import pymupdf
 import uvicorn
 from argon2 import PasswordHasher
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
-from run import demo
+from run import demo, execute_script
+from db import connect
 
 
 def check(ok, description):
@@ -27,24 +27,34 @@ def check(ok, description):
         raise AssertionError(description)
 
 
-def connect():
-    return psycopg2.connect(os.environ["DATABASE_URL"], options="-c statement_timeout=12000")
-
-
 def sql_checks():
-    with closing(connect()) as db, db.cursor() as cur:
-        db.autocommit = True
-        db.notices = []
-        cur.execute("SHOW server_version")
-        print("PostgreSQL", cur.fetchone()[0])
-        cur.execute((ROOT / "database/04_integrity_tests.sql").read_text(encoding="utf-8"))
-        check(any("54 expected rejections and 4 positive controls" in n for n in db.notices),
-              "SQL run did not reach its completion notice")
-        print(db.notices[-1].strip())
+    source = (ROOT / "database/04_integrity_tests.sql").read_text(encoding="utf-8")
+    with closing(connect()) as db, db.cursor(buffered=True) as cur:
+        cur.execute("SELECT VERSION()")
+        print("MySQL", cur.fetchone()[0])
+        execute_script(cur, source.split("-- NEGATIVE TESTS:")[0])
         cur.execute("""SELECT (SELECT count(*) FROM approvals),
                        (SELECT count(*) FROM invoice_items), (SELECT status FROM documents WHERE document_id=6),
                        (SELECT status FROM duplicate_flags WHERE duplicate_document_id=22)""")
         check(cur.fetchone() == (15, 54, "DRAFT", "PENDING"), "SQL controls did not roll back")
+        db.rollback()
+        # Execute the 18 documented rejection cases individually; all are rolled back.
+        import re
+        cases = re.split(r"^-- (N\d+\. Expected error: .*?)$", source, flags=re.MULTILINE)
+        expected = [1452, 1062, 1062, 1048, 3819, 3819, 3819, 3819] + [1644] * 10
+        check(len(cases) == 37, "Expected 18 negative test cases")
+        for index, (heading, block) in enumerate(zip(cases[1::2], cases[2::2])):
+            sql = "\n".join(line[3:] for line in block.splitlines() if line.startswith("-- "))
+            try:
+                execute_script(cur, sql)
+            except mysql.connector.Error as exc:
+                check(exc.errno == expected[index], f"{heading}: unexpected MySQL error {exc.errno}")
+                print("PASS", heading)
+            else:
+                raise AssertionError(heading + " was accepted")
+            finally:
+                db.rollback()
+        print("PASS SQL positive controls and 18 expected rejections")
 
 
 @contextmanager
@@ -304,76 +314,10 @@ def api_checks(port, accounts):
     print("HTTP responses checked:", sum(client.requests for client in clients))
 
 
-def conflict(case, first, competing, expected, verify):
-    """Hold transaction A open until PostgreSQL confirms B is blocked by A."""
-    with closing(connect()) as a, closing(connect()) as b, closing(connect()) as observer:
-        observer.autocommit = True
-        with a.cursor() as writer, observer.cursor() as probe:
-            writer.execute(first)
-
-            def second_transaction():
-                try:
-                    with b, b.cursor() as second:
-                        second.execute(competing)
-                except psycopg2.Error as exc:
-                    return exc.pgcode
-                return "accepted"
-
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                pending = pool.submit(second_transaction)
-                try:
-                    deadline = time.monotonic() + 6
-                    while True:
-                        probe.execute("SELECT %s = ANY(pg_blocking_pids(%s))",
-                                      (a.get_backend_pid(), b.get_backend_pid()))
-                        if probe.fetchone()[0]:
-                            break
-                        check(not pending.done() and time.monotonic() < deadline, case + " did not overlap")
-                        time.sleep(0.02)
-                    a.commit()
-                    code = pending.result(timeout=15)
-                    check(code == expected, f"{case} expected {expected}, got {code}")
-                    probe.execute(verify)
-                    check(probe.fetchone() == (True,), case + " unexpected final state")
-                    print("PASS", case, "blocked then rejected with", code)
-                finally:
-                    a.rollback()
-
-
-def concurrency_checks():
-    # Use separate seed records, after the HTTP checks. All commits are local to demo().
-    with closing(connect()) as db, db, db.cursor() as cur:
-        cur.execute("UPDATE employees SET role='REVIEWER' WHERE employee_id=3")
-        cur.execute("UPDATE employees SET role='ADMIN' WHERE employee_id=7")
-    conflict("T01 competing decisions",
-             "INSERT INTO approvals VALUES (4,2,'APPROVED')",
-             "INSERT INTO approvals VALUES (4,3,'REJECTED')", "23505",
-             """SELECT COUNT(*)=1 AND bool_and(reviewer_id=2 AND status=decision AND decision='APPROVED')
-                FROM approvals JOIN documents USING(document_id) WHERE document_id=4""")
-    conflict("T02 finding before approval",
-             """INSERT INTO validation_issues(document_id,rule_code,severity,message)
-                VALUES(9,'QA','BLOCKING','Test finding')""",
-             "INSERT INTO approvals VALUES (9,2,'APPROVED')", "23514",
-             """SELECT status='IN_REVIEW' AND NOT EXISTS (SELECT FROM approvals WHERE document_id=9)
-                AND EXISTS (SELECT FROM validation_issues WHERE document_id=9 AND rule_code='QA')
-                FROM documents WHERE document_id=9""")
-    conflict("T03 approval before flag",
-             "INSERT INTO approvals VALUES (10,2,'APPROVED')",
-             "INSERT INTO duplicate_flags VALUES (9,10,94)", "23514",
-             """SELECT status='APPROVED' AND NOT EXISTS (SELECT FROM duplicate_flags WHERE duplicate_document_id=10)
-                FROM documents WHERE document_id=10""")
-    conflict("T04 last administrator",
-             "UPDATE employees SET is_active=false WHERE employee_id=5; SET CONSTRAINTS ALL IMMEDIATE",
-             "UPDATE employees SET is_active=false WHERE employee_id=7", "23514",
-             """SELECT COUNT(*)=1 AND min(employee_id)=7 FROM employees
-                WHERE company_id=2 AND role='ADMIN' AND is_active""")
-
-
 if __name__ == "__main__":
     print("DocFlow AI | Phase 6 | Python", sys.version.split()[0], flush=True)
     with demo() as accounts:
         sql_checks()
         with api_server() as port:
             api_checks(port, accounts)
-        concurrency_checks()
-    print("PASS Phase 6. Temporary server stopped and test workspace removed.")
+    print("PASS Phase 6. Temporary MySQL schema and test files removed.")

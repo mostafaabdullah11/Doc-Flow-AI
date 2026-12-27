@@ -1,0 +1,3 @@
+DATABASE_URL=postgresql://docflow_app@127.0.0.1:5432/docflow_ai
+PGPASSWORD=YOUR_PASSWORD
+DOCFLOW_PORT=8000
